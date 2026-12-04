@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "assets": {
+    "24f33750-b4f6-4d52-be2c-28d23ab45cd2": {
+      "name": "A_puppy_form_version...-2046558788-0.png",
+      "path": ".ohmygame/local/references/A_puppy_form_version...-2046558788-0.png",
+      "origin": "uploaded",
+      "purpose": "reference"
+    },
+    "01babca3-e584-4b3e-83db-4f271e7f9cfd": {
+      "name": "image.png",
+      "path": ".ohmygame/local/references/image.png",
+      "origin": "uploaded",
+      "purpose": "reference"
+    },
+    "1ab35902-0727-428f-b8f5-b49a3800f725": {
+      "name": "image-2.png",
+      "path": ".ohmygame/local/references/image-2.png",
+      "origin": "uploaded",
+      "purpose": "reference"
+    },
+    "77a68dc4-b4f7-4c85-8a81-597d68f4b445": {
+      "name": "image-3.png",
+      "path": ".ohmygame/local/references/image-3.png",
+      "origin": "uploaded",
+      "purpose": "reference"
+    }
+  }
+}

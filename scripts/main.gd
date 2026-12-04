@@ -1,293 +1,301 @@
 extends Node2D
 
-const PetScript = preload("res://scripts/pet_controller.gd")
-const QueueScript = preload("res://scripts/encounter_queue.gd")
+const PetScene = preload("res://scenes/pet.tscn")
 const SaveScript = preload("res://scripts/save_manager.gd")
-
-const VIEW_W := 800.0
-const GROUND_Y := 211.0
-const COMMON_INTERVAL := 8.0
-const RARE_INTERVAL := 42.0
-const PANEL_BG := Color(0.12, 0.13, 0.19, 0.94)
-const PANEL_EDGE := Color(0.82, 0.79, 0.96, 0.9)
+const MonsterDataScript = preload("res://scripts/monster_data.gd")
+const ExplorationScript = preload("res://scripts/exploration/ExplorationController.gd")
+const PET_SCALE := 1.25
+const PET_CENTER := Vector2(180.0, 520.0)
+const WINDOW_SIZE := Vector2i(360, 640)
+const PET_WIDTH := 100.0
+const PET_HEIGHT := 100.0
+const EDGE_MARGIN := 8.0
+const TAB_NAMES := ["狀態", "背包", "技能", "設定"]
+const TAB_WIDTH := 48.0
+const TAB_GAP := 2.0
+const TAB_START_X := 530.0
+const TAB_Y := 174.0
+const CONDITION_FIELDS := {"hunger": 100, "mood": 70, "energy": 100, "affinity": 0, "health": 100}
 
 var pet: PetController
-var encounter_queue: EncounterQueue
-var exp_points := 0
-var level := 1
-var items: Dictionary = {}
-var common_timer := 2.0
-var rare_timer := RARE_INTERVAL
-var enemy: Dictionary = {}
-var enemy_hp := 0
-var enemy_timer := 0.0
-var toast := "正在陪伴你，慢慢探索中……"
-var toast_timer := 4.0
-var queue_open := false
-var battle_active := false
-var battle_panel_open := false
-var battle_enemy: Dictionary = {}
-var battle_enemy_hp := 0
-var battle_log := ""
+var monster: Dictionary
+var active_tab := -1
+var tabs_visible := false
+var wheel_open_time := 0.0
 var save_timer := 0.0
-var interaction_count := 0
+var dragging := false
+var drag_offset := Vector2.ZERO
+var ui_font: Font = ThemeDB.fallback_font
+var exploration = ExplorationScript.new()
+var control_rect := Rect2(32, 210, 150, 28)
+var speed_rect := Rect2(194, 210, 150, 28)
 
 func _ready() -> void:
-	encounter_queue = QueueScript.new()
-	pet = PetScript.new()
-	pet.position = Vector2(130, GROUND_Y)
-	pet.world_left = 65.0
-	pet.world_right = 735.0
-	add_child(pet)
+	ui_font = _load_ui_font()
 	var saved := SaveScript.load_game()
-	if not saved.is_empty():
-		exp_points = int(saved.get("exp", 0))
-		level = int(saved.get("level", 1))
-		items = saved.get("items", {})
-		encounter_queue.restore(saved.get("encounters", []))
-		battle_enemy = saved.get("active_encounter", {})
-		if not battle_enemy.is_empty():
-			battle_active = true
-			battle_panel_open = false
-			battle_enemy_hp = int(saved.get("active_encounter_hp", battle_enemy.get("hp", 1)))
-	_update_level()
+	monster = _restore_monster(saved.get("monster", {}))
+	pet = PetScene.instantiate() as PetController
+	pet.position = PET_CENTER
+	pet.display_scale = PET_SCALE
+	add_child(pet)
+	var window_position: Variant = saved.get("window_position", [])
+	if window_position is Array and window_position.size() == 2:
+		DisplayServer.window_set_position(Vector2i(int(window_position[0]), int(window_position[1])))
+	var saved_pet_position: Variant = saved.get("pet_position", [])
+	if saved_pet_position is Array and saved_pet_position.size() == 2:
+		pet.position = Vector2(float(saved_pet_position[0]), float(saved_pet_position[1]))
+	_sync_exploration_bounds(true)
+	_update_mouse_region()
 	queue_redraw()
 
 func _process(delta: float) -> void:
-	toast_timer = maxf(0.0, toast_timer - delta)
-	common_timer -= delta
-	rare_timer -= delta
+	if tabs_visible:
+		wheel_open_time += delta
+	if not dragging:
+		exploration.step(delta)
+	_update_mouse_region()
+	queue_redraw()
 	save_timer += delta
-	if common_timer <= 0.0:
-		common_timer = COMMON_INTERVAL + randf_range(-1.5, 2.0)
-		_spawn_common_enemy()
-	if rare_timer <= 0.0:
-		rare_timer = RARE_INTERVAL + randf_range(0.0, 18.0)
-		_spawn_rare_encounter()
-	if not enemy.is_empty():
-		enemy_timer -= delta
-		if enemy_timer <= 0.0:
-			_auto_attack_common()
-	if save_timer >= 20.0:
+	if save_timer >= 2.0:
 		save_timer = 0.0
 		_save()
-	queue_redraw()
 
 func _input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_ESCAPE:
-			if battle_active and battle_panel_open:
-				battle_panel_open = false
-				toast = "遭遇已暫時收起；點右上角可繼續。"
-				toast_timer = 3.0
-			elif queue_open:
-				queue_open = false
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+		if _pet_hit_test(event.position) or tabs_visible:
+			tabs_visible = not tabs_visible
+			active_tab = -1
+			wheel_open_time = 0.0
+			_update_mouse_region()
 			queue_redraw()
-		elif event.keycode == KEY_SPACE and battle_active and battle_panel_open:
-			_battle_attack()
-		elif event.keycode == KEY_ENTER and battle_active and battle_panel_open and battle_enemy_hp <= 0:
-			battle_active = false
-			battle_enemy.clear()
-			toast = "稀有遭遇完成！寵物繼續探索。"
-			toast_timer = 3.0
-			_save()
-	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
-		_handle_click(event.position)
-
-func _handle_click(pos: Vector2) -> void:
-	# Compact controls stay out of the pet's way. Queue is hidden until requested.
-	if Rect2(716, 12, 72, 30).has_point(pos):
-		if battle_active:
-			battle_panel_open = not battle_panel_open
-			queue_open = false
-		else:
-			queue_open = not queue_open
-		queue_redraw()
-		return
-	if battle_active and battle_panel_open:
-		if Rect2(515, 178, 105, 34).has_point(pos) and battle_enemy_hp > 0:
-			_battle_attack()
-		elif Rect2(635, 178, 105, 34).has_point(pos) and battle_enemy_hp <= 0:
-			battle_active = false
-			battle_panel_open = false
-			battle_enemy.clear()
-			battle_enemy_hp = 0
-			toast = "遭遇完成，探索繼續。"
-			toast_timer = 3.0
-			_save()
-		return
-	if queue_open:
-		for i in range(encounter_queue.size()):
-			var row := Rect2(530, 68 + i * 34, 244, 29)
-			if row.has_point(pos):
-				_begin_battle(i)
+			return
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		if event.pressed:
+			var wheel_action := _wheel_button_at(event.position) if tabs_visible else -1
+			if wheel_action >= 0:
+				_handle_wheel_action(wheel_action)
 				return
-		if not Rect2(515, 38, 280, 206).has_point(pos):
-			queue_open = false
-		return
-	if pet and Rect2(pet.position.x - 36, GROUND_Y - 65, 72, 70).has_point(pos):
-		interaction_count += 1
-		pet.pat()
-		toast = "摸摸！牠開心地蹭了蹭你的手。"
-		toast_timer = 2.6
+			if active_tab == 3:
+				if Rect2(pet.position.x - 86, pet.position.y - 154, 172, 32).has_point(event.position):
+					exploration.toggle_exploring()
+				elif Rect2(pet.position.x - 86, pet.position.y - 116, 172, 32).has_point(event.position):
+					exploration.cycle_speed_preset()
+				elif Rect2(pet.position.x - 86, pet.position.y - 78, 172, 32).has_point(event.position):
+					active_tab = -1
+				_update_mouse_region()
+				queue_redraw()
+				return
+			if active_tab == 0 and _handle_status_action(event.position):
+				_save()
+				queue_redraw()
+				return
+			if _pet_hit_test(event.position):
+				dragging = true
+				exploration.set_dragging(true)
+				drag_offset = event.position - pet.position
+			else:
+				tabs_visible = false
+				active_tab = -1
+			_update_mouse_region()
+			queue_redraw()
+		else:
+			dragging = false
+			exploration.set_dragging(false)
+			_update_mouse_region()
+			_save()
+	elif event is InputEventMouseMotion and dragging:
+		pet.position = get_local_mouse_position() - drag_offset
+		var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+		var win_pos := DisplayServer.window_get_position()
+		pet.position.x = clampf(pet.position.x, float(usable.position.x - win_pos.x) + PET_WIDTH * 0.5, float(usable.end.x - win_pos.x) - PET_WIDTH * 0.5)
+		pet.position.y = clampf(pet.position.y, float(usable.position.y - win_pos.y) + PET_HEIGHT * 0.5, float(usable.end.y - win_pos.y) - PET_HEIGHT * 0.5)
+		_update_mouse_region()
+		_save()
+
+func _wheel_centers() -> Array[Vector2]:
+	var result: Array[Vector2] = []
+	var _x := clampf(pet.position.x, 48.0, 312.0)
+	var radius := 132.0
+	for i in range(4):
+		var angle := deg_to_rad(210.0 + 40.0 * float(i))
+		result.append(pet.position + Vector2(cos(angle), sin(angle)) * radius)
+	return result
+
+func _visible_wheel_centers() -> Array[Vector2]:
+	var result: Array[Vector2] = []
+	for center in _wheel_centers():
+		result.append(Vector2(
+			clampf(center.x, 34.0, float(WINDOW_SIZE.x) - 34.0),
+			clampf(center.y, 34.0, float(WINDOW_SIZE.y) - 34.0)
+		))
+	return result
+
+func _wheel_button_at(point: Vector2) -> int:
+	var centers := _visible_wheel_centers()
+	for i in range(centers.size()):
+		if centers[i].distance_to(point) <= 30.0 and wheel_open_time >= i * 0.08 + 0.12:
+			return i
+	return -1
+
+func _handle_wheel_action(action: int) -> void:
+	match action:
+		0:
+			active_tab = 0 if active_tab != 0 else -1
+		1:
+			active_tab = 1
+		2:
+			active_tab = 2
+		3:
+			active_tab = 3 if active_tab != 3 else -1
+	_update_mouse_region()
 	queue_redraw()
 
-func _spawn_common_enemy() -> void:
-	if not enemy.is_empty():
-		return
-	enemy = MonsterData.random_common()
-	enemy_hp = int(enemy.hp)
-	enemy_timer = 0.9
+func _tab_at(point: Vector2) -> int:
+	for i in range(TAB_NAMES.size()):
+		var rect := Rect2(TAB_START_X + i * (TAB_WIDTH + TAB_GAP), TAB_Y, TAB_WIDTH, 34.0)
+		if rect.has_point(point):
+			return i
+	return -1
 
-func _auto_attack_common() -> void:
-	if enemy.is_empty():
-		return
-	pet.attack()
-	var damage := randi_range(5, 8) + level - 1
-	enemy_hp -= damage
-	enemy_timer = 1.0
-	if enemy_hp <= 0:
-		var defeated := enemy.duplicate(true)
-		enemy.clear()
-		exp_points += int(defeated.exp)
-		items[defeated.drop] = int(items.get(defeated.drop, 0)) + 1
-		toast = "%s 已經被打敗！EXP +%d · %s +1" % [defeated.name, defeated.exp, defeated.drop]
-		toast_timer = 3.2
-		_update_level()
-	else:
-		toast = "寵物正在和 %s 互動……" % enemy.name
-		toast_timer = 1.2
-	pet.finish_attack()
+func _handle_status_action(point: Vector2) -> bool:
+	var condition: Dictionary = monster["condition"]
+	if Rect2(32, 210, 150, 28).has_point(point):
+		condition["hunger"] = mini(100, int(condition["hunger"]) + 25)
+		condition["mood"] = mini(100, int(condition["mood"]) + 3)
+		return true
+	if Rect2(194, 210, 150, 28).has_point(point):
+		condition["energy"] = mini(100, int(condition["energy"]) + 30)
+		return true
+	return false
 
-func _spawn_rare_encounter() -> void:
-	var rare := MonsterData.random_rare()
-	if encounter_queue.enqueue(rare):
-		toast = "發現稀有訪客：%s（已放入待處理清單）" % rare.name
-	else:
-		toast = "有稀有訪客經過，但清單已滿；日常探索照常進行。"
-	toast_timer = 4.0
-	# Intentionally do not open a panel or start a battle here.
+func _sync_exploration_bounds(_reset_position: bool) -> void:
+	# The desktop window remains stationary; only the pet's local position changes.
+	pet.position.x = clampf(pet.position.x, PET_WIDTH * 0.5, float(WINDOW_SIZE.x) - PET_WIDTH * 0.5)
+	pet.position.y = clampf(pet.position.y, PET_HEIGHT * 0.5, float(WINDOW_SIZE.y) - PET_HEIGHT * 0.5)
 
-func _begin_battle(queue_index: int = 0) -> void:
-	if battle_active or queue_index < 0 or queue_index >= encounter_queue.size():
-		return
-	var pending := encounter_queue.to_array()
-	battle_enemy = pending[queue_index].duplicate(true)
-	pending.remove_at(queue_index)
-	encounter_queue.restore(pending)
-	battle_enemy_hp = int(battle_enemy.get("hp", 1))
-	battle_active = true
-	battle_panel_open = true
-	queue_open = false
-	battle_log = "選擇了 %s。準備好時開始挑戰。" % battle_enemy.get("name", "稀有訪客")
-	_save()
-	queue_redraw()
+func _update_mouse_region() -> void:
+	var rect := Rect2(pet.position.x - PET_WIDTH * 0.5, pet.position.y - PET_HEIGHT * 0.5, PET_WIDTH, PET_HEIGHT)
+	if tabs_visible:
+		for center in _visible_wheel_centers():
+			rect = rect.merge(Rect2(center - Vector2(32, 32), Vector2(64, 64)))
+	if active_tab >= 0:
+		rect = rect.merge(_content_panel_rect())
+	DisplayServer.window_set_mouse_passthrough(_rect_polygon(rect))
 
-func _battle_attack() -> void:
-	if not battle_active or battle_enemy_hp <= 0:
-		return
-	var damage := randi_range(7, 11) + level - 1
-	battle_enemy_hp = maxi(0, battle_enemy_hp - damage)
-	if battle_enemy_hp <= 0:
-		exp_points += int(battle_enemy.get("exp", 0))
-		var drop: String = str(battle_enemy.get("drop", "素材"))
-		items[drop] = int(items.get(drop, 0)) + 1
-		battle_log = "成功擊退 %s！EXP +%d，%s +1" % [battle_enemy.name, battle_enemy.exp, drop]
-		_update_level()
-	else:
-		battle_log = "造成 %d 點傷害，對方還有 %d HP。" % [damage, battle_enemy_hp]
-	queue_redraw()
+func _content_panel_rect() -> Rect2:
+	var tabs := _wheel_centers()
+	var highest_button_y := tabs[0].y
+	for center in tabs:
+		highest_button_y = minf(highest_button_y, center.y)
+	var panel_bottom := highest_button_y - 42.0
+	var panel_height := minf(156.0, maxf(96.0, panel_bottom - 12.0))
+	var panel_x := clampf(pet.position.x - 125.0, 8.0, float(WINDOW_SIZE.x) - 258.0)
+	return Rect2(panel_x, maxf(8.0, panel_bottom - panel_height), 250.0, panel_height)
 
-func _update_level() -> void:
-	var new_level := 1 + int(exp_points / 50)
-	if new_level > level:
-		level = new_level
-		toast = "成長了！目前 Lv.%d" % level
-		toast_timer = 3.0
+func _load_ui_font() -> Font:
+	var candidates := [
+		"C:/Windows/Fonts/msjh.ttc",
+		"C:/Windows/Fonts/msjhbd.ttc",
+		"C:/Windows/Fonts/msyh.ttc",
+		"C:/Windows/Fonts/simhei.ttf"
+	]
+	for path in candidates:
+		if not FileAccess.file_exists(path):
+			continue
+		var font_file := FontFile.new()
+		if font_file.load_dynamic_font(path) == OK:
+			font_file.allow_system_fallback = true
+			return font_file
+	var system_font := SystemFont.new()
+	system_font.font_names = PackedStringArray(["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei"])
+	return system_font
+
+func _rect_polygon(rect: Rect2) -> PackedVector2Array:
+	return PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y)])
+
+func _restore_monster(saved_monster: Variant) -> Dictionary:
+	var monster_data := MonsterDataScript.create_default()
+	if saved_monster is Dictionary:
+		monster_data.merge(saved_monster, true)
+	var condition: Dictionary = CONDITION_FIELDS.duplicate(true)
+	var saved_condition: Variant = monster_data.get("condition", {})
+	if saved_condition is Dictionary:
+		for key in CONDITION_FIELDS:
+			condition[key] = clampi(int(saved_condition.get(key, CONDITION_FIELDS[key])), 0, 100)
+	monster_data["condition"] = condition
+	return monster_data
+
+func _pet_hit_test(point: Vector2) -> bool:
+	var image := pet.pet_texture.get_image()
+	if image == null:
+		return false
+	var bob := sin(pet.animation_time * 7.0) * 2.0
+	var texture_position := pet.position + Vector2(-32.0 * PET_SCALE, -32.0 * PET_SCALE + bob * PET_SCALE)
+	var local := (point - texture_position) / PET_SCALE
+	if local.x < 0.0 or local.y < 0.0 or local.x >= 64.0 or local.y >= 64.0:
+		return false
+	return image.get_pixelv(Vector2i(local)).a > 0.1
 
 func _save() -> void:
-	SaveScript.save_game({"exp": exp_points, "level": level, "items": items, "encounters": encounter_queue.to_array(), "active_encounter": battle_enemy if battle_active else {}, "active_encounter_hp": battle_enemy_hp if battle_active else 0})
+	var screen_position := DisplayServer.window_get_position()
+	SaveScript.save_game({"window_position": [screen_position.x, screen_position.y], "pet_position": [pet.position.x, pet.position.y], "monster": monster})
 
 func _draw() -> void:
-	_draw_environment()
-	_draw_common_enemy()
-	_draw_minimal_controls()
-	_draw_toast()
-	if queue_open:
-		_draw_queue_panel()
-	if battle_active and battle_panel_open:
-		_draw_battle_panel()
+	_draw_scrolling_ground()
+	if tabs_visible:
+		var labels := ["狀態", "背包", "技能", "設定"]
+		var centers := _visible_wheel_centers()
+		for i in range(centers.size()):
+			var progress := clampf((wheel_open_time - i * 0.08) / 0.20, 0.0, 1.0)
+			progress = 1.0 - pow(1.0 - progress, 3.0)
+			var button_center := pet.position.lerp(centers[i], progress)
+			var radius := 30.0 * progress
+			if radius > 1.0:
+				draw_circle(button_center, radius, Color("342c4c", 0.96))
+				draw_arc(button_center, radius, 0.0, TAU, 36, Color("c9b7ed"), 2.0)
+				if progress > 0.8:
+					draw_string(ui_font, button_center + Vector2(-25, 4), labels[i], HORIZONTAL_ALIGNMENT_CENTER, 50, 10, Color.WHITE)
+		if active_tab >= 0:
+			var panel := _content_panel_rect()
+			draw_rect(panel, Color(0.10, 0.12, 0.18, 0.96))
+			draw_rect(panel, Color("c9b7ed"), false, 1.0)
+			if active_tab == 0:
+				_draw_status_page()
+			elif active_tab == 1:
+				_draw_simple_page("背包", "目前尚無可用物品")
+			elif active_tab == 2:
+				_draw_simple_page("技能", "技能功能尚未開放")
+			elif active_tab == 3:
+				_draw_settings_page()
 
-func _draw_environment() -> void:
-	# Transparent desktop overlay: only a small floating island and soft accents.
-	draw_circle(Vector2(400, 214), 315, Color(0.55, 0.66, 0.82, 0.035))
-	draw_rect(Rect2(18, GROUND_Y + 1, 764, 7), Color(0.24, 0.31, 0.31, 0.13))
-	draw_rect(Rect2(35, GROUND_Y - 3, 730, 6), Color(0.56, 0.73, 0.49, 0.92))
-	draw_rect(Rect2(52, GROUND_Y + 3, 695, 4), Color(0.40, 0.53, 0.43, 0.75))
-	for i in range(13):
-		var x := 48.0 + i * 58.0
-		draw_line(Vector2(x, GROUND_Y - 3), Vector2(x - 3, GROUND_Y - 11 - (i % 3) * 2), Color(0.76, 0.86, 0.62, 0.9), 1.5)
-	for flower in [Vector2(90, 202), Vector2(300, 204), Vector2(620, 202), Vector2(730, 204)]:
-		draw_circle(flower, 3.0, Color(0.96, 0.78, 0.88, 0.95))
-		draw_circle(flower + Vector2(0, -3), 2.0, Color(1.0, 0.91, 0.72, 1.0))
+func _draw_status_page() -> void:
+	var condition: Dictionary = monster.get("condition", {})
+	var panel := _content_panel_rect()
+	draw_rect(panel, Color(0.10, 0.12, 0.18, 0.94))
+	draw_string(ui_font, panel.position + Vector2(14, 26), str(monster.get("name", "怪獸")), HORIZONTAL_ALIGNMENT_LEFT, 220, 14, Color("fff0c8"))
+	var rows := [["飢餓", "hunger"], ["心情", "mood"], ["精力", "energy"], ["親密度", "affinity"], ["健康", "health"]]
+	for i in range(rows.size()):
+		var y := panel.position.y + 52 + i * 20
+		var value := int(condition.get(rows[i][1], 0))
+		draw_string(ui_font, Vector2(panel.position.x + 14, y), rows[i][0], HORIZONTAL_ALIGNMENT_LEFT, 65, 11, Color.WHITE)
+		draw_rect(Rect2(panel.position.x + 84, y - 9, 140, 8), Color("303547"))
+		draw_rect(Rect2(panel.position.x + 84, y - 9, 1.4 * value, 8), Color("68c7bc"))
 
-func _draw_common_enemy() -> void:
-	if enemy.is_empty():
-		return
-	var ex := clampf(pet.position.x + 94.0, 90.0, 750.0)
-	draw_circle(Vector2(ex, GROUND_Y - 12), 13, Color("79c98c"))
-	draw_circle(Vector2(ex - 5, GROUND_Y - 18), 4, Color("a7e6a8"))
-	draw_circle(Vector2(ex - 4, GROUND_Y - 12), 1.5, Color("263b3b"))
-	draw_circle(Vector2(ex + 4, GROUND_Y - 12), 1.5, Color("263b3b"))
-	draw_rect(Rect2(ex - 17, GROUND_Y - 34, 34, 3), Color(0.12, 0.15, 0.16, 0.7))
-	draw_rect(Rect2(ex - 16, GROUND_Y - 33, 32.0 * maxf(float(enemy_hp) / float(enemy.hp), 0.0), 1.5), Color("e78b92"))
+func _draw_simple_page(title: String, message: String) -> void:
+	draw_rect(_content_panel_rect(), Color(0.10, 0.12, 0.18, 0.94))
+	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 28), title + ":" + message, HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
 
-func _draw_minimal_controls() -> void:
-	var label := "遭遇 %d/5" % encounter_queue.size()
-	if battle_active:
-		label = "繼續遭遇" if not battle_panel_open else "遭遇中"
-	draw_rect(Rect2(716, 12, 72, 30), Color(0.15, 0.16, 0.23, 0.76))
-	draw_rect(Rect2(716, 12, 72, 30), PANEL_EDGE, false, 1.0)
-	draw_string(ThemeDB.fallback_font, Vector2(723, 31), label, HORIZONTAL_ALIGNMENT_LEFT, 62, 10, Color("fff8ff"))
+func _draw_settings_page() -> void:
+	draw_rect(_content_panel_rect(), Color(0.10, 0.12, 0.18, 0.96))
+	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 32), "探索" + ("暫停" if exploration.is_exploring else "繼續"), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 70), "速度" + exploration.get_speed_label(), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 108), "點此收合設定", HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
 
-func _draw_toast() -> void:
-	if toast_timer <= 0.0:
-		return
-	var font := ThemeDB.fallback_font
-	var width := minf(610.0, maxf(270.0, toast.length() * 13.0 + 36.0))
-	var rect := Rect2((VIEW_W - width) / 2.0, 157, width, 29)
-	draw_rect(rect, Color(0.13, 0.15, 0.21, 0.82))
-	draw_rect(rect, Color(0.82, 0.78, 0.94, 0.55), false, 1.0)
-	draw_string(font, Vector2(rect.position.x + 13, 176), toast, HORIZONTAL_ALIGNMENT_LEFT, width - 24, 11, Color("fff9ff"))
-
-func _draw_queue_panel() -> void:
-	var rect := Rect2(515, 38, 280, 206)
-	_draw_panel(rect)
-	draw_string(ThemeDB.fallback_font, Vector2(532, 61), "稀有訪客 · 待你決定", HORIZONTAL_ALIGNMENT_LEFT, 240, 14, Color("fff3c8"))
-	if encounter_queue.size() == 0:
-		draw_string(ThemeDB.fallback_font, Vector2(535, 112), "目前沒有待處理的遭遇。", HORIZONTAL_ALIGNMENT_LEFT, 230, 12, Color.WHITE)
-	for i in range(encounter_queue.size()):
-		var item := encounter_queue.to_array()[i]
-		var row := Rect2(530, 68 + i * 34, 248, 29)
-		draw_rect(row, Color(0.31, 0.30, 0.40, 0.88))
-		draw_string(ThemeDB.fallback_font, Vector2(540, 87 + i * 34), "%s  ·  Lv.?" % item.get("name", "訪客"), HORIZONTAL_ALIGNMENT_LEFT, 160, 11, Color.WHITE)
-		draw_string(ThemeDB.fallback_font, Vector2(710, 87 + i * 34), "查看 ›", HORIZONTAL_ALIGNMENT_LEFT, 55, 11, Color("e9d8ff"))
-	draw_string(ThemeDB.fallback_font, Vector2(535, 229), "點選一位訪客才會開始遭遇 · ESC 關閉", HORIZONTAL_ALIGNMENT_LEFT, 250, 9, Color("d9d4e4"))
-
-func _draw_battle_panel() -> void:
-	var rect := Rect2(470, 54, 310, 170)
-	_draw_panel(rect)
-	draw_string(ThemeDB.fallback_font, Vector2(490, 81), "稀有遭遇", HORIZONTAL_ALIGNMENT_LEFT, 250, 16, Color("fff0bf"))
-	draw_string(ThemeDB.fallback_font, Vector2(490, 109), str(battle_enemy.get("name", "訪客")), HORIZONTAL_ALIGNMENT_LEFT, 250, 14, Color.WHITE)
-	draw_string(ThemeDB.fallback_font, Vector2(490, 130), "HP  %d / %d" % [battle_enemy_hp, int(battle_enemy.get("hp", 1))], HORIZONTAL_ALIGNMENT_LEFT, 250, 11, Color("f3c5ce"))
-	draw_string(ThemeDB.fallback_font, Vector2(490, 151), battle_log, HORIZONTAL_ALIGNMENT_LEFT, 270, 10, Color("e8e1ee"))
-	if battle_enemy_hp > 0:
-		draw_rect(Rect2(515, 178, 105, 34), Color("8c6bb5"))
-		draw_string(ThemeDB.fallback_font, Vector2(543, 200), "攻擊", HORIZONTAL_ALIGNMENT_LEFT, 60, 13, Color.WHITE)
-	else:
-		draw_rect(Rect2(635, 178, 105, 34), Color("557d69"))
-		draw_string(ThemeDB.fallback_font, Vector2(663, 200), "完成", HORIZONTAL_ALIGNMENT_LEFT, 60, 13, Color.WHITE)
-
-func _draw_panel(rect: Rect2) -> void:
-	draw_rect(rect, PANEL_BG)
-	draw_rect(rect, PANEL_EDGE, false, 1.2)
+func _draw_scrolling_ground() -> void:
+	var y := float(WINDOW_SIZE.y - 18)
+	draw_rect(Rect2(0, y, WINDOW_SIZE.x, 18), Color(0.12, 0.16, 0.18, 0.75))
+	draw_line(Vector2(0, y), Vector2(WINDOW_SIZE.x, y), Color(0.45, 0.72, 0.63, 0.9), 2.0)
+	var offset: float = exploration.scroll_offset
+	for i in range(-1, 14):
+		var x := fposmod(float(i) * 64.0 - offset, float(WINDOW_SIZE.x))
+		draw_rect(Rect2(x, y + 6, 24, 4), Color(0.65, 0.78, 0.62, 0.8))
