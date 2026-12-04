@@ -5,6 +5,7 @@ const SaveScript = preload("res://scripts/save_manager.gd")
 const MonsterDataScript = preload("res://scripts/monster_data.gd")
 const ExplorationScript = preload("res://scripts/exploration/ExplorationController.gd")
 const PetStatusScript = preload("res://scripts/pet/PetStatusManager.gd")
+const InventoryScript = preload("res://scripts/pet/InventoryManager.gd")
 const PET_SCALE := 1.25
 const PET_CENTER := Vector2(180.0, 520.0)
 const WINDOW_SIZE := Vector2i(360, 640)
@@ -29,6 +30,8 @@ var drag_offset := Vector2.ZERO
 var ui_font: Font = ThemeDB.fallback_font
 var exploration = ExplorationScript.new()
 var status_manager = PetStatusScript.new()
+var inventory = InventoryScript.new()
+var inventory_feedback := ""
 var control_rect := Rect2(32, 210, 150, 28)
 var speed_rect := Rect2(194, 210, 150, 28)
 
@@ -37,6 +40,7 @@ func _ready() -> void:
 	ui_font = _load_ui_font()
 	var saved := SaveScript.load_game()
 	var pet_save := status_manager.load_data()
+	inventory.load_data(pet_save.get("inventory", {}))
 	monster = _restore_monster(saved.get("monster", {}))
 	if not pet_save.is_empty():
 		monster["condition"] = status_manager.status.duplicate(true)
@@ -94,6 +98,9 @@ func _input(event: InputEvent) -> void:
 			var wheel_action := _wheel_button_at(event.position) if tabs_visible else -1
 			if wheel_action >= 0:
 				_handle_wheel_action(wheel_action)
+				return
+			if active_tab == 0 and _handle_inventory_click(event.position):
+				queue_redraw()
 				return
 			if active_tab == 3:
 				if Rect2(pet.position.x - 86, pet.position.y - 154, 172, 32).has_point(event.position):
@@ -188,6 +195,23 @@ func _handle_status_action(point: Vector2) -> bool:
 		return true
 	return false
 
+func _inventory_use_rect(panel: Rect2, index: int) -> Rect2:
+	return Rect2(panel.position.x + panel.size.x - 58.0, panel.position.y + 124.0 + index * 32.0, 50.0, 22.0)
+
+func _handle_inventory_click(point: Vector2) -> bool:
+	var panel := _content_panel_rect()
+	var items := inventory.get_items()
+	for i in range(items.size()):
+		if _inventory_use_rect(panel, i).has_point(point):
+			var condition: Dictionary = monster["condition"]
+			var result: Dictionary = inventory.use_item(str(items[i]["id"]), condition)
+			inventory_feedback = str(result["message"])
+			status_manager.status = condition.duplicate(true)
+			if bool(result["success"]):
+				_save()
+			return true
+	return panel.has_point(point)
+
 func _sync_exploration_bounds(_reset_position: bool) -> void:
 	# The desktop window remains stationary; only the pet's local position changes.
 	pet.position.x = clampf(pet.position.x, PET_WIDTH * 0.5, float(WINDOW_SIZE.x) - PET_WIDTH * 0.5)
@@ -208,7 +232,8 @@ func _content_panel_rect() -> Rect2:
 	for center in tabs:
 		highest_button_y = minf(highest_button_y, center.y)
 	var panel_bottom := highest_button_y - 42.0
-	var panel_height := minf(156.0, maxf(96.0, panel_bottom - 12.0))
+	var desired_height := 276.0 if active_tab == 0 else 156.0
+	var panel_height := minf(desired_height, maxf(96.0, panel_bottom - 12.0))
 	var panel_x := clampf(pet.position.x - 125.0, 8.0, float(WINDOW_SIZE.x) - 258.0)
 	return Rect2(panel_x, maxf(8.0, panel_bottom - panel_height), 250.0, panel_height)
 
@@ -263,6 +288,7 @@ func _save() -> void:
 		"pet_position": [pet.position.x, pet.position.y],
 		"exploration": exploration.get_state(),
 		"monster": monster,
+		"inventory": inventory.quantities.duplicate(true),
 	}
 	status_manager.status = monster.get("condition", status_manager.status).duplicate(true)
 	status_manager.save_data(extra)
@@ -288,9 +314,9 @@ func _draw() -> void:
 			draw_rect(panel, Color(0.10, 0.12, 0.18, 0.96))
 			draw_rect(panel, Color("c9b7ed"), false, 1.0)
 			if active_tab == 0:
-				_draw_status_page()
+				_draw_inventory_page()
 			elif active_tab == 1:
-				_draw_simple_page("背包", "目前尚無可用物品?")
+				_draw_simple_page("背包倉庫", "目前尚無素材、裝備或寵物蛋。")
 			elif active_tab == 2:
 				_draw_simple_page("技能", "技能功能尚未開放?")
 			elif active_tab == 3:
@@ -329,3 +355,28 @@ func _draw_settings_page() -> void:
 	draw_string(ui_font, panel.position + Vector2(14, 32), "探索?" + ("暫停" if exploration.is_exploring else "繼續"), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
 	draw_string(ui_font, panel.position + Vector2(14, 70), "速度?" + exploration.get_speed_label(), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
 	draw_string(ui_font, panel.position + Vector2(14, 108), "點此收合設定", HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+
+func _draw_inventory_page() -> void:
+	var panel := _content_panel_rect()
+	var items := inventory.get_items()
+	var condition: Dictionary = monster.get("condition", {})
+	draw_string(ui_font, panel.position + Vector2(12, 16), "目前狀態", HORIZONTAL_ALIGNMENT_LEFT, 220, 13, Color("fff0c8"))
+	var stat_rows := [["飢餓", "hunger"], ["心情", "mood"], ["精力", "energy"], ["親密度", "affinity"], ["健康", "health"]]
+	for i in range(stat_rows.size()):
+		var y := panel.position.y + 38.0 + float(i) * 16.0
+		var value := float(condition.get(stat_rows[i][1], 0.0))
+		draw_string(ui_font, Vector2(panel.position.x + 12, y), stat_rows[i][0], HORIZONTAL_ALIGNMENT_LEFT, 48, 10, Color.WHITE)
+		draw_rect(Rect2(panel.position.x + 66, y - 8, 128, 7), Color("303547"))
+		draw_rect(Rect2(panel.position.x + 66, y - 8, 1.28 * value, 7), Color("68c7bc"))
+		draw_string(ui_font, Vector2(panel.position.x + 198, y), "%d" % roundi(value), HORIZONTAL_ALIGNMENT_LEFT, 34, 10, Color.WHITE)
+	draw_line(panel.position + Vector2(10, 116), panel.position + Vector2(panel.size.x - 10, 116), Color("8b7cab", 0.8), 1.0)
+	for i in range(items.size()):
+		var row_y := panel.position.y + 124.0 + float(i) * 32.0
+		var item: Dictionary = items[i]
+		draw_string(ui_font, Vector2(panel.position.x + 12, row_y + 11), "%s x%d" % [item["name"], int(item["quantity"])], HORIZONTAL_ALIGNMENT_LEFT, 165, 11, Color.WHITE)
+		draw_string(ui_font, Vector2(panel.position.x + 12, row_y + 25), str(item["effect"]), HORIZONTAL_ALIGNMENT_LEFT, 176, 9, Color("c9d5e6"))
+		var use_rect := _inventory_use_rect(panel, i)
+		draw_rect(use_rect, Color("557d69") if int(item["quantity"]) > 0 else Color("454a55"))
+		draw_string(ui_font, use_rect.position + Vector2(8, 15), "使用", HORIZONTAL_ALIGNMENT_LEFT, 38, 10, Color.WHITE)
+	if not inventory_feedback.is_empty():
+		draw_string(ui_font, panel.position + Vector2(12, panel.size.y - 5), inventory_feedback, HORIZONTAL_ALIGNMENT_LEFT, 225, 10, Color("fff0c8"))
