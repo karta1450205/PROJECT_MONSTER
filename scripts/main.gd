@@ -4,6 +4,7 @@ const PetScene = preload("res://scenes/pet.tscn")
 const SaveScript = preload("res://scripts/save_manager.gd")
 const MonsterDataScript = preload("res://scripts/monster_data.gd")
 const ExplorationScript = preload("res://scripts/exploration/ExplorationController.gd")
+const PetStatusScript = preload("res://scripts/pet/PetStatusManager.gd")
 const PET_SCALE := 1.25
 const PET_CENTER := Vector2(180.0, 520.0)
 const WINDOW_SIZE := Vector2i(360, 640)
@@ -27,13 +28,26 @@ var dragging := false
 var drag_offset := Vector2.ZERO
 var ui_font: Font = ThemeDB.fallback_font
 var exploration = ExplorationScript.new()
+var status_manager = PetStatusScript.new()
 var control_rect := Rect2(32, 210, 150, 28)
 var speed_rect := Rect2(194, 210, 150, 28)
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	ui_font = _load_ui_font()
 	var saved := SaveScript.load_game()
+	var pet_save := status_manager.load_data()
 	monster = _restore_monster(saved.get("monster", {}))
+	if not pet_save.is_empty():
+		monster["condition"] = status_manager.status.duplicate(true)
+		if pet_save.has("window_position"):
+			saved["window_position"] = pet_save["window_position"]
+		if pet_save.has("pet_position"):
+			saved["pet_position"] = pet_save["pet_position"]
+		if pet_save.has("exploration") and pet_save["exploration"] is Dictionary:
+			exploration.restore_state(pet_save["exploration"])
+	else:
+		status_manager.status = monster["condition"].duplicate(true)
 	pet = PetScene.instantiate() as PetController
 	pet.position = PET_CENTER
 	pet.display_scale = PET_SCALE
@@ -53,11 +67,17 @@ func _process(delta: float) -> void:
 		wheel_open_time += delta
 	if not dragging:
 		exploration.step(delta)
+	status_manager.update(delta, exploration.is_exploring)
+	monster["condition"] = status_manager.status.duplicate(true)
 	_update_mouse_region()
 	queue_redraw()
 	save_timer += delta
 	if save_timer >= 2.0:
 		save_timer = 0.0
+		_save()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_save()
 
 func _input(event: InputEvent) -> void:
@@ -238,7 +258,15 @@ func _pet_hit_test(point: Vector2) -> bool:
 
 func _save() -> void:
 	var screen_position := DisplayServer.window_get_position()
-	SaveScript.save_game({"window_position": [screen_position.x, screen_position.y], "pet_position": [pet.position.x, pet.position.y], "monster": monster})
+	var extra := {
+		"window_position": [screen_position.x, screen_position.y],
+		"pet_position": [pet.position.x, pet.position.y],
+		"exploration": exploration.get_state(),
+		"monster": monster,
+	}
+	status_manager.status = monster.get("condition", status_manager.status).duplicate(true)
+	status_manager.save_data(extra)
+	SaveScript.save_game(extra)
 
 func _draw() -> void:
 	_draw_scrolling_ground()
@@ -262,34 +290,11 @@ func _draw() -> void:
 			if active_tab == 0:
 				_draw_status_page()
 			elif active_tab == 1:
-				_draw_simple_page("背包", "目前尚無可用物品")
+				_draw_simple_page("背包", "目前尚無可用物品?")
 			elif active_tab == 2:
-				_draw_simple_page("技能", "技能功能尚未開放")
+				_draw_simple_page("技能", "技能功能尚未開放?")
 			elif active_tab == 3:
 				_draw_settings_page()
-
-func _draw_status_page() -> void:
-	var condition: Dictionary = monster.get("condition", {})
-	var panel := _content_panel_rect()
-	draw_rect(panel, Color(0.10, 0.12, 0.18, 0.94))
-	draw_string(ui_font, panel.position + Vector2(14, 26), str(monster.get("name", "怪獸")), HORIZONTAL_ALIGNMENT_LEFT, 220, 14, Color("fff0c8"))
-	var rows := [["飢餓", "hunger"], ["心情", "mood"], ["精力", "energy"], ["親密度", "affinity"], ["健康", "health"]]
-	for i in range(rows.size()):
-		var y := panel.position.y + 52 + i * 20
-		var value := int(condition.get(rows[i][1], 0))
-		draw_string(ui_font, Vector2(panel.position.x + 14, y), rows[i][0], HORIZONTAL_ALIGNMENT_LEFT, 65, 11, Color.WHITE)
-		draw_rect(Rect2(panel.position.x + 84, y - 9, 140, 8), Color("303547"))
-		draw_rect(Rect2(panel.position.x + 84, y - 9, 1.4 * value, 8), Color("68c7bc"))
-
-func _draw_simple_page(title: String, message: String) -> void:
-	draw_rect(_content_panel_rect(), Color(0.10, 0.12, 0.18, 0.94))
-	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 28), title + ":" + message, HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
-
-func _draw_settings_page() -> void:
-	draw_rect(_content_panel_rect(), Color(0.10, 0.12, 0.18, 0.96))
-	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 32), "探索" + ("暫停" if exploration.is_exploring else "繼續"), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
-	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 70), "速度" + exploration.get_speed_label(), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
-	draw_string(ui_font, _content_panel_rect().position + Vector2(14, 108), "點此收合設定", HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
 
 func _draw_scrolling_ground() -> void:
 	var y := float(WINDOW_SIZE.y - 18)
@@ -299,3 +304,28 @@ func _draw_scrolling_ground() -> void:
 	for i in range(-1, 14):
 		var x := fposmod(float(i) * 64.0 - offset, float(WINDOW_SIZE.x))
 		draw_rect(Rect2(x, y + 6, 24, 4), Color(0.65, 0.78, 0.62, 0.8))
+
+func _draw_status_page() -> void:
+	var condition: Dictionary = monster.get("condition", {})
+	var panel := _content_panel_rect()
+	draw_rect(panel, Color(0.10, 0.12, 0.18, 0.94))
+	draw_string(ui_font, panel.position + Vector2(14, 26), str(monster.get("name", "星紋靈犬")), HORIZONTAL_ALIGNMENT_LEFT, 220, 14, Color("fff0c8"))
+	var rows := [["飢餓", "hunger"], ["心情", "mood"], ["精力", "energy"], ["親密度", "affinity"], ["健康", "health"]]
+	for i in range(rows.size()):
+		var y := panel.position.y + 52 + i * 20
+		var value := float(condition.get(rows[i][1], 0.0))
+		draw_string(ui_font, Vector2(panel.position.x + 14, y), rows[i][0], HORIZONTAL_ALIGNMENT_LEFT, 65, 11, Color.WHITE)
+		draw_rect(Rect2(panel.position.x + 84, y - 9, 140, 8), Color("303547"))
+		draw_rect(Rect2(panel.position.x + 84, y - 9, 1.4 * value, 8), Color("68c7bc"))
+
+func _draw_simple_page(title: String, message: String) -> void:
+	var panel := _content_panel_rect()
+	draw_rect(panel, Color(0.10, 0.12, 0.18, 0.94))
+	draw_string(ui_font, panel.position + Vector2(14, 28), title + "?" + message, HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+
+func _draw_settings_page() -> void:
+	var panel := _content_panel_rect()
+	draw_rect(panel, Color(0.10, 0.12, 0.18, 0.96))
+	draw_string(ui_font, panel.position + Vector2(14, 32), "探索?" + ("暫停" if exploration.is_exploring else "繼續"), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+	draw_string(ui_font, panel.position + Vector2(14, 70), "速度?" + exploration.get_speed_label(), HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
+	draw_string(ui_font, panel.position + Vector2(14, 108), "點此收合設定", HORIZONTAL_ALIGNMENT_LEFT, 220, 12, Color.WHITE)
